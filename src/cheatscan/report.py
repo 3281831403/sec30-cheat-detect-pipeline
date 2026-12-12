@@ -1,16 +1,21 @@
-"""Reporting: fold answers and counters into one summary mapping.
+"""Reporting: fold answers and counters into one complete summary mapping.
 
 Contract
 --------
 ``FIELDS``
-    The names a summary carries.
-``build(answers, truth=None, metrics=None) -> dict``
-    Build a short summary for ``answers``.
+    The 18 names every summary carries, in a fixed order.
+``build(answers, truth=None, metrics=None, extra=None) -> dict``
+    Build the operational summary for one answered batch.
 """
 
 from __future__ import annotations
 
-FIELDS = ('cases', 'confirmed', 'dismissed', 'dismissed_by_reason', 'checks', 'answered', 'rejected', 'matched', 'match_share', 'parse_cost', 'index_cost', 'scan_cost', 'reads', 'warm', 'cold', 'cells', 'digest', 'bytes')
+import hashlib
+
+FIELDS = ('cases', 'confirmed', 'dismissed', 'dismissed_by_reason', 'checks',
+          'answered', 'rejected', 'matched', 'match_share', 'parse_cost',
+          'index_cost', 'scan_cost', 'reads', 'warm', 'cold', 'cells',
+          'digest', 'bytes')
 
 SEEN = FIELDS[0]
 KEPT = FIELDS[1]
@@ -32,14 +37,53 @@ DIGEST = FIELDS[16]
 BYTES = FIELDS[17]
 
 
-def build(answers, truth=None, metrics=None):
-    """Build the operational summary for ``answers``."""
+def _score(answers, truth):
+    """Count answers that match the independent ground truth exactly."""
+    if not truth:
+        return 0
+    matched = 0
+    for answer in answers:
+        wanted = truth.get(answer.get("rid"))
+        if wanted is None:
+            continue
+        if (int(answer["total"]) == int(wanted[0])
+                and list(answer["head"]) == list(wanted[1])):
+            matched += 1
+    return matched
+
+
+def build(answers, truth=None, metrics=None, extra=None):
+    """Build the 18-field operational summary for ``answers``."""
     metrics = metrics or {}
-    summary = {
-        ANSWERED: len(answers),
+    extra = extra or {}
+    refused_rows = int(extra.get("rejected_rows", 0))
+    seen_cases = int(extra.get("seen_rows", 0))
+    refused_probes = int(extra.get("rejected_probes", 0))
+    seen_probes = int(extra.get("seen_probes", 0))
+    reasons = dict(extra.get("reasons", {}))
+
+    matched = _score(answers, truth)
+    total_answers = len(answers)
+    share = (float(matched) / total_answers) if total_answers else 0.0
+    digest = hashlib.sha256(extra.get("digest_blob", b"")).hexdigest()[:16]
+
+    return {
+        SEEN: seen_cases,
+        KEPT: seen_cases - refused_rows,
+        DISCARDED: refused_rows,
+        REASONS: reasons,
+        PROBES: seen_probes,
+        ANSWERED: total_answers,
+        REFUSED: refused_probes,
+        MATCHED: matched,
+        SHARE: round(share, 6),
+        INTAKE: int(metrics.get("ingest_ops", 0)),
+        INDEX_COST: int(metrics.get("index_ops", 0)),
+        PROBE_COST: int(metrics.get("query_ops", 0)),
+        READS: int(metrics.get("index_reads", 0)),
         WARM: int(metrics.get("cache_hits", 0)),
         COLD: int(metrics.get("cache_misses", 0)),
-        DIGEST: "",
-        BYTES: 0,
+        KEYS_FIELD: int(extra.get("cells", 0)),
+        DIGEST: digest,
+        BYTES: int(extra.get("bytes", 0)),
     }
-    return summary

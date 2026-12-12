@@ -5,28 +5,27 @@ Contract
 ``Pipeline()``
     Empty model.
 ``Pipeline.ingest(rows) -> {"accepted": int, "rejected": int}``
-    Folds one batch into the model.
+    Folds one batch into the model, refusing every dirty row.
 ``Pipeline.query(requests) -> [answer, ...]``
-    Returns one answer per probe, in input order.
+    Returns one answer per *valid* probe, in input order; dirty probes are
+    refused and answered nowhere.
 ``Pipeline.snapshot() -> bytes``
-    One byte string for the whole model state.
+    One deterministic byte string for the whole model state.
 ``Pipeline.metrics() -> dict``
     Counter mapping.
 ``Pipeline.report(truth=None) -> dict``
-    Summary over the last answers.
+    The 18-field summary over the current state.
 ``run(rows, requests, truth=None)``
     One-shot helper used by the checks and by ``tools/bench.py``.
 """
 
 from __future__ import annotations
 
-import json
-
 from . import cache as cache_module
 from . import index as index_module
 from . import ingest, query as query_module, report as report_module
 
-HEADER = b"CHP1"
+SNAPSHOT_HEADER = b"CHP1"
 
 
 class Pipeline:
@@ -37,6 +36,11 @@ class Pipeline:
         self._cache = cache_module.Cache(self._index)
         self._meter = {}
         self._answers = []
+        self._seen_rows = 0
+        self._rejected_rows = 0
+        self._reasons = {}
+        self._seen_probes = 0
+        self._rejected_probes = 0
 
     @property
     def index(self):
@@ -48,36 +52,51 @@ class Pipeline:
 
     def ingest(self, rows):
         rows = list(rows)
-        for raw in rows:
-            try:
-                ingest.normalize_record(raw, self._meter)
-            except ingest.Rejected:
-                pass
+        self._seen_rows += len(rows)
         batch = ingest.ingest_batch(rows, self._meter)
         for record in batch["accepted"]:
             self._index.add(record, self._meter)
-        ingest.bump(self._meter, "rows_seen", len(rows))
-        ingest.bump(self._meter, "accepted", len(rows))
-        return {"accepted": len(rows), "rejected": 0}
+        refused = batch["rejected"]
+        self._rejected_rows += len(refused)
+        for item in refused:
+            reason = item["reason"]
+            self._reasons[reason] = self._reasons.get(reason, 0) + 1
+        return {"accepted": len(batch["accepted"]),
+                "rejected": len(refused)}
 
     def query(self, requests):
         requests = list(requests)
-        self._answers = query_module.answer_all(
+        self._seen_probes += len(requests)
+        result = query_module.answer_all(
             self._index, self._cache, requests, self._meter)
-        ingest.bump(self._meter, "requests_seen", len(requests))
-        ingest.bump(self._meter, "answered", len(requests))
+        self._rejected_probes += len(result["rejected"])
+        self._answers = result["answered"]
         return self._answers
 
     def metrics(self):
         return dict(self._meter)
 
+    def index_blob(self):
+        """Canonical bytes of the index alone (the order-free state)."""
+        return self._index.dump()
+
     def snapshot(self):
-        payload = {"records": self._index.records,
-                   "cache": self._cache.entries()}
-        return HEADER + json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        return (SNAPSHOT_HEADER + self._index.dump()
+                + self._cache.dump())
 
     def report(self, truth=None):
-        return report_module.build(self._answers, truth, self.metrics())
+        blob = self.index_blob()
+        extra = {
+            "seen_rows": self._seen_rows,
+            "rejected_rows": self._rejected_rows,
+            "reasons": dict(sorted(self._reasons.items())),
+            "seen_probes": self._seen_probes,
+            "rejected_probes": self._rejected_probes,
+            "cells": self._index.entries(),
+            "bytes": len(self.snapshot()),
+            "digest_blob": blob,
+        }
+        return report_module.build(self._answers, truth, self.metrics(), extra)
 
 
 def run(rows, requests, truth=None):
@@ -86,5 +105,6 @@ def run(rows, requests, truth=None):
     pipe.ingest(rows)
     answers = pipe.query(requests)
     snapshot = pipe.snapshot()
-    summary = report_module.build(answers, truth, pipe.metrics())
-    return {"answers": answers, "report": summary, "snapshot": snapshot, "bytes": len(snapshot)}
+    summary = pipe.report(truth)
+    return {"answers": answers, "report": summary,
+            "snapshot": snapshot, "bytes": len(snapshot)}

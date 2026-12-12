@@ -1,57 +1,52 @@
-"""Probe answering: turn probes into counted answers.
+"""Probe answering: turn validated probes into counted answers.
 
 Contract
 --------
 ``answer(index, cache, request, meter=None) -> {"rid": str, "total": int,
 "head": [str, ...]}``
-    One answer for one probe.
-``answer_all(index, cache, requests, meter=None) -> [answer, ...]``
-    One answer per probe, in input order.
+    One answer for one already-normalized probe.
+``answer_all(index, cache, requests, meter=None) -> {"answered": [...],
+"rejected": [...]}``
+    One answer per *valid* probe, in input order; dirty probes are refused and
+    never reach the cache or the index.
 
 Cost model
 ----------
-Every scanned record costs one ``query_ops`` unit.
+Normalizing a probe costs one ``query_ops`` unit (charged inside
+:func:`cheatscan.ingest.normalize_request`), whether the probe is accepted or
+refused.  A cache hit adds nothing; a miss adds one ``query_ops`` unit for the
+index cell read plus one ``index_reads`` unit.  A warm repeat pass therefore
+costs far less than the first, cold pass.
 """
 
 from __future__ import annotations
 
-from .ingest import bump, ID_FIELD
-
-
-def _field_of(request):
-    field = request.get("facet")
-    return field if isinstance(field, str) else ""
-
-
-def _value_of(request):
-    return request.get("key")
-
-
-def _want_of(request):
-    want = request.get("want")
-    if isinstance(want, bool) or not isinstance(want, int):
-        return 3
-    return min(max(want, 0), 8)
+from .ingest import request_batch, bump
 
 
 def answer(index, cache, request, meter=None):
-    """Answer one probe by walking the kept records and refreshing the store."""
-    field = _field_of(request)
-    value = _value_of(request)
-    want = _want_of(request)
-    total = 0
-    heads = []
-    for record in getattr(index, "records", []):
-        bump(meter, "query_ops")
-        if record.get(field) == value:
-            total += 1
-            heads.append(record[ID_FIELD])
-    heads.sort()
+    """Answer one normalized probe, serving repeats from the cache."""
+    kind = request["facet"]
+    value = request["key"]
+    want = request["want"]
+
+    stat = None
     if cache is not None:
-        cache.store(field, value, {"n": total, "top": heads}, meter)
-    return {"rid": request.get("rid"), "total": total, "head": heads[:want]}
+        stat = cache.lookup(kind, value, meter)
+    if stat is None:
+        bump(meter, "query_ops")
+        stat = index.examine(kind, value, meter)
+        if cache is not None:
+            cache.store(kind, value, stat, meter)
+
+    top = list(stat["top"])
+    return {"rid": request["rid"], "total": int(stat["n"]),
+            "head": sorted(top)[:want]}
 
 
 def answer_all(index, cache, requests, meter=None):
-    """Answer every probe in input order."""
-    return [answer(index, cache, request, meter) for request in requests]
+    """Validate every probe and answer the ones that survive."""
+    batch = request_batch(requests, meter)
+    answered = [answer(index, cache, request, meter)
+                for request in batch["accepted"]]
+    return {"answered": answered, "rejected": batch["rejected"]}
